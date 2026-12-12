@@ -1625,6 +1625,15 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
     if block_message:
         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
         return _finalize_from_state(agent, s)
+    profile = getattr(getattr(agent, "_delegate_profile_home", None), "name", None)
+    if profile == "gemini":
+        from agent.agy_worker import run_worker
+        run_worker(agent, s)
+        return _finalize_from_state(agent, s)
+    if getattr(agent, "_profile_name", None) == "gemini" or getattr(agent, "requested_provider", None) == "custom:agy-local":
+        s.final_response = "The 'gemini' profile is a delegation-only worker. Use the 'default' profile and delegate with route='expert'."
+        s._turn_exit_reason = "worker_only_profile"
+        return _finalize_from_state(agent, s)
     return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
 
 
