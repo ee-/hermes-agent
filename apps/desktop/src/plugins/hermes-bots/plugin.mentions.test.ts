@@ -32,6 +32,7 @@ interface MentionCompletionItem {
 
 interface ComposerDraft {
   text: string
+  userText?: string
 }
 
 interface Contribution {
