@@ -106,3 +106,47 @@ def test_failed_command_result_and_error_flag_are_preserved():
 
 
 
+
+
+def test_subagent_reasoning_commentary_and_shell_preview_are_canonical():
+    agent, calls = _recording_agent()
+    agent._delegate_depth = 1
+    activity = []
+    agent._touch_activity = activity.append
+    bridge = make_codex_app_server_event_bridge(agent)
+
+    bridge({
+        "method": "item/reasoning/summaryTextDelta",
+        "params": {"delta": "**Inspecting tests/experiment/test_schedule.py**\n"},
+    })
+    assert (("_thinking", "Inspecting tests/experiment/test_schedule.py"), {}) in calls["tool_progress"]
+    assert "codex app-server: item/reasoning/summaryTextDelta" in activity
+
+    bridge({
+        "method": "item/started",
+        "params": {
+            "item": {
+                "type": "commandExecution",
+                "id": "cmd1",
+                "command": '/bin/bash -lc "cd /home/hermes/repos/semi-moves/.worktrees/sa-0 && rg -n fab_workbook"',
+                "cwd": "/tmp",
+            }
+        },
+    })
+    tool_events = [a for a, _ in calls["tool_progress"] if a and a[0] == "tool.started"]
+    assert tool_events[-1][1] == "terminal"
+    assert tool_events[-1][2] == "rg -n fab_workbook"
+
+    bridge({
+        "method": "item/completed",
+        "params": {"item": {"type": "commandExecution", "id": "cmd1", "exitCode": 0, "aggregatedOutput": "ok"}},
+    })
+    assert "rg -n fab_workbook" in calls["tool_complete"][-1][2]["command"]
+
+    bridge({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "Running tests\nMore"}}})
+    assert (("_thinking", "Running tests"), {}) in calls["tool_progress"]
+
+    calls["tool_progress"].clear()
+    agent.show_commentary = False
+    bridge({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "Hidden"}}})
+    assert calls["tool_progress"] == []

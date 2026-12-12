@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List
 
 from agent.display import redact_tool_args_for_display
 from agent.reasoning_summaries import redact_reasoning_fields
+from agent.external_progress import ExternalProgressReporter, format_paths_preview
 from agent.redact import redact_sensitive_text
 from agent.redact_phone_policy import redact_assistant_reply
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
@@ -346,10 +347,9 @@ def _codex_item_to_preview(item: dict, args: dict | None = None) -> Any:
     item_type = item.get("type") or ""
     if item_type in _PREVIEW_FIELDS:
         source = args if args is not None else item
-        return (source.get(_PREVIEW_FIELDS[item_type]) or "")[:120] or None
+        return (source.get(_PREVIEW_FIELDS[item_type]) or "") or None
     if item_type == "fileChange":
-        paths = [c.get("path") for c in _item_changes(item) if c.get("path")]
-        return (", ".join(paths[:3]) + (f", +{len(paths) - 3} more" if len(paths) > 3 else "")) if paths else None
+        return format_paths_preview([c.get("path") for c in _item_changes(item) if c.get("path")])
     if item_type in _MCP_LIKE_ITEM_TYPES:
         args = args if args is not None else item.get("arguments") or {}
         if isinstance(args, dict) and args:
@@ -404,52 +404,36 @@ def _stable_call_id(item: dict, name: str) -> str:
 def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
     """Build the ``on_event`` callback for ``CodexAppServerSession(on_event=...)``.
 
-    Tool items fire ``tool_progress_callback`` plus the stable-ID ``tool_start_callback`` /
-    ``tool_complete_callback`` card hooks; deltas go to ``_fire_stream_delta`` / ``_fire_reasoning_delta``;
-    a completed agentMessage goes to ``_emit_interim_assistant_message`` (the gateway's ``already_streamed``
-    check dedupes against streamed deltas). Current-turn progress refreshes the activity clock even
-    without display hooks. Every callback is guarded so a buggy display hook cannot tear down the turn loop."""
-    # item_id -> (tool_name, args, started_monotonic); duration even when codex omits durationMs.
-    started: dict[str, tuple[str, dict, float]] = {}
+    Translates Codex app-server JSON-RPC notifications into ``ExternalProgressReporter``
+    so tool cards, canonical Hermes progress labels, shell/worktree-cd unwrapping, subagent
+    thinking previews, and streaming deltas share one implementation with TurnRuntime plugins."""
+    reporter = ExternalProgressReporter(agent, source="codex", touch_activity=False)
 
     def agent_cb(attr: str, fail_msg: str, *fail_args: Any, args: tuple = (), kwargs: dict | None = None) -> None:
         _call_guarded(getattr(agent, attr, None), fail_msg, *fail_args, args=args, kwargs=kwargs)
 
     def _fire_tool_started(item: dict) -> None:
-        item_id, name = item.get("id") or "", _codex_item_to_tool_name(item)
+        name = _codex_item_to_tool_name(item)
         args = _codex_item_to_args(item)
-        if item_id:
-            started[item_id] = (name, args, time.monotonic())
-        shown = _codex_display_args(name, args)
-        agent_cb("tool_progress_callback", "tool_progress_callback raised on tool.started for %s", name,
-                 args=("tool.started", name, _codex_item_to_preview(item, shown), shown))
-        # Stable-ID tool card (TUI/desktop) fires alongside the progress bubble.
-        agent_cb("tool_start_callback", "tool_start_callback raised for %s", name,
-                 args=(_stable_call_id(item, name), name, shown))
+        reporter.on_tool_started(_stable_call_id(item, name), name, _codex_item_to_preview(item, args), args)
 
     def _fire_tool_completed(item: dict) -> None:
         name = _codex_item_to_tool_name(item)
-        prior = started.pop(item_id, None) if (item_id := item.get("id") or "") else None
-        # Prefer codex's durationMs; else our started timestamp; else None (some codex
-        # versions only emit completed for fast items).
         codex_ms = item.get("durationMs")
-        has_codex_ms = isinstance(codex_ms, (int, float)) and codex_ms >= 0
-        duration: Any = codex_ms / 1000.0 if has_codex_ms else (time.monotonic() - prior[2] if prior else None)
+        duration = codex_ms / 1000.0 if isinstance(codex_ms, (int, float)) and codex_ms >= 0 else None
         result, is_error = _codex_item_completion_payload(item)
-        agent_cb("tool_progress_callback", "tool_progress_callback raised on tool.completed for %s", name,
-                 args=("tool.completed", name, None, None),
-                 kwargs={"duration": duration, "is_error": is_error, "result": result})
-        args = prior[1] if prior is not None else _codex_item_to_args(item)
-        agent_cb("tool_complete_callback", "tool_complete_callback raised for %s", name,
-                 args=(_stable_call_id(item, name), name, _codex_display_args(name, args), result))
+        reporter.on_tool_completed(
+            _stable_call_id(item, name), name,
+            duration=duration, is_error=is_error, result=result, args=_codex_item_to_args(item),
+        )
 
-    def _fire_delta(params: dict, attr: str) -> None:
-        text = _delta_text(params)
-        # Single-writer guard (#65991): a superseded stream must not pollute the turn's accumulated text
-        # (which also feeds the interim-visible-text de-dup comparison), even when a caller reaches this
-        # directly (the tool-suppressed content path) rather than through _fire_stream_delta.
-        if text:
-            agent_cb(attr, f"{attr} raised", args=(text,))
+    def _on_message_delta(params: dict) -> None:
+        if text := _delta_text(params):
+            reporter.on_message_delta(text)
+
+    def _on_reasoning_delta(params: dict) -> None:
+        if text := _delta_text(params):
+            reporter.on_thinking(text)
 
     def _fire_agent_message_completed(item: dict) -> None:
         text = item.get("text") or ""
@@ -457,10 +441,8 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
         if isinstance(text, str) and text.strip() and getattr(agent, "show_commentary", True):
             agent_cb("_emit_interim_assistant_message", "_emit_interim_assistant_message raised",
                      args=({"role": "assistant", "content": text},))
-        # Each agentMessage item is its own delivered message: the completed item was just compared
-        # against ITS deltas, so drop them before the next item's deltas arrive. Otherwise the buffer
-        # holds "commentary + final", the final agentMessage no longer prefix-matches, and it is
-        # re-delivered with already_streamed=False as a second copy (#74248 boundary 2).
+            reporter.on_commentary(text)
+        # Each agentMessage item is its own delivered message: drop prior deltas before the next item arrives (#74248).
         agent._current_streamed_assistant_text = ""
 
     def _on_item(params: dict, completed: bool) -> None:
@@ -472,8 +454,15 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
             (_fire_tool_completed if completed else _fire_tool_started)(item)
         elif completed and item_type == "agentMessage":
             _fire_agent_message_completed(item)
+        elif completed and item_type == "reasoning":
+            reporter.flush()
+
+    delta_emitters = {
+        "_fire_stream_delta": _on_message_delta,
+        "_fire_reasoning_delta": _on_reasoning_delta,
+    }
     handlers: dict[str, Callable[[dict], None]] = {
-        method: functools.partial(_fire_delta, attr=attr) for method, attr in _CODEX_TEXT_DELTA_METHODS
+        method: delta_emitters[attr] for method, attr in _CODEX_TEXT_DELTA_METHODS
     }
     handlers["item/started"] = lambda p: _on_item(p, completed=False)
     handlers["item/completed"] = lambda p: _on_item(p, completed=True)

@@ -17,6 +17,8 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.external_progress import ExternalProgressReporter
+from agent.redact import redact_sensitive_text
 from agent.provider_base import ProviderBase
 from agent.provider_registry import ProviderRegistry, is_available_safe, lower_key
 from hermes_cli.config import load_config_readonly
@@ -121,22 +123,35 @@ def _resolve_provider(name: str) -> tuple[Optional[TurnRuntimeProvider], str]:
     return provider, ""
 
 
-def _build_context(agent: Any, s: Any, settings: Mapping[str, Any]) -> TurnRuntimeContext:
+def _build_context(
+    agent: Any, s: Any, settings: Mapping[str, Any], reporter: ExternalProgressReporter
+) -> TurnRuntimeContext:
     from tools.terminal_tool import get_session_cwd  # health: allow PLC0415 -- avoid agent<->tools startup import
 
     raw_cwd = getattr(agent, "session_cwd", None) or get_session_cwd(s.effective_task_id) or ""
     delegate_home = getattr(agent, "_delegate_profile_home", None)
     delegate_name = Path(delegate_home).name if isinstance(delegate_home, (str, os.PathLike)) else getattr(delegate_home, "name", None)
     profile_name = str(delegate_name or getattr(agent, "_profile_name", None) or "default")
-    is_subagent = bool(getattr(agent, "is_subagent", False) or delegate_home is not None)
-
-    def _emit_delta(text: str) -> None:
-        if text:
-            agent._fire_stream_delta(text)
+    is_subagent = bool(getattr(agent, "is_subagent", False) or getattr(agent, "_delegate_depth", 0) > 0 or delegate_home is not None)
 
     def _emit_tool_progress(
-        event: str, tool_name: str, preview: str = "", args: Optional[dict[str, Any]] = None, *, is_error: bool = False
+        event: str,
+        tool_name: str,
+        preview: str = "",
+        args: Optional[dict[str, Any]] = None,
+        *,
+        is_error: bool = False,
+        call_id: str = "",
     ) -> None:
+        if event == "_thinking":
+            reporter.on_thinking(tool_name or preview)
+            return
+        if event == "tool.started":
+            reporter.on_tool_started(call_id, tool_name, preview or None, args)
+            return
+        if event == "tool.completed":
+            reporter.on_tool_completed(call_id, tool_name, preview=preview or None, is_error=is_error, args=args)
+            return
         cb = getattr(agent, "tool_progress_callback", None)
         if cb:
             cb(event, tool_name, preview, args or {}, is_error=is_error)
@@ -149,7 +164,7 @@ def _build_context(agent: Any, s: Any, settings: Mapping[str, Any]) -> TurnRunti
         profile_name=profile_name,
         is_subagent=is_subagent,
         config=settings,
-        emit_delta=_emit_delta,
+        emit_delta=reporter.on_message_delta,
         emit_tool_progress=_emit_tool_progress,
         drain_steer=lambda: agent._drain_pending_steer(),
         is_interrupted=lambda: bool(getattr(agent, "_interrupt_requested", False)),
@@ -167,8 +182,10 @@ def run_configured_turn_runtime(agent: Any, s: Any) -> bool:
         s._turn_exit_reason = f"turn_runtime_unavailable({name})"
         s.final_response = error
         return True
+    reporter = ExternalProgressReporter(agent, source=name)
     try:
-        result = provider.run_turn(_build_context(agent, s, settings))
+        result = provider.run_turn(_build_context(agent, s, settings, reporter))
+        reporter.flush()
         if not isinstance(result, TurnRuntimeResult):
             raise TypeError(
                 f"Turn runtime '{name}' returned {type(result).__name__}, expected TurnRuntimeResult"
@@ -181,7 +198,9 @@ def run_configured_turn_runtime(agent: Any, s: Any) -> bool:
         logger.exception("Turn runtime '%s' failed", name)
         s.failed = True
         s._turn_exit_reason = f"turn_runtime_failed({name})"
-        s.final_response = f"Turn runtime '{name}' failed: {type(exc).__name__}: {exc}"
+        s.final_response = redact_sensitive_text(
+            f"Turn runtime '{name}' failed: {type(exc).__name__}: {exc}", force=True
+        )
         return True
     s.final_response = result.response
     s.failed = bool(result.failed)
