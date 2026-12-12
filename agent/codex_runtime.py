@@ -349,7 +349,7 @@ def _codex_item_to_preview(item: dict, args: dict | None = None) -> Any:
         source = args if args is not None else item
         return (source.get(_PREVIEW_FIELDS[item_type]) or "") or None
     if item_type == "fileChange":
-        return format_paths_preview([c.get("path") for c in _item_changes(item) if c.get("path")])
+        return format_paths_preview([p for c in _item_changes(item) if isinstance(p := c.get("path"), str)])
     if item_type in _MCP_LIKE_ITEM_TYPES:
         args = args if args is not None else item.get("arguments") or {}
         if isinstance(args, dict) and args:

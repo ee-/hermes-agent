@@ -30,7 +30,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional, cast
 
 from hermes_cli import _subprocess_compat
 
@@ -81,7 +81,7 @@ def compat_workspace_git(cwd, *, worktree_add: bool = False) -> Optional[Workspa
         guarded = workspace_git_fn(cwd, worktree_add=True) if worktree_add else workspace_git_fn(cwd)
         if guarded is None:
             return None
-        return guarded if isinstance(guarded, ws_git_cls) else ws_git_cls(guarded[0], guarded[1])
+        return cast("WorkspaceGit", guarded if isinstance(guarded, ws_git_cls) else ws_git_cls(guarded[0], guarded[1]))
     legacy_env_fn = getattr(_subprocess_compat, "noninteractive_repo_git_env", None)
     if legacy_env_fn is None:
         return None
@@ -92,7 +92,7 @@ def compat_workspace_git(cwd, *, worktree_add: bool = False) -> Optional[Workspa
     git_exe = shutil.which("git")
     if base_env is None or not git_exe:
         return None
-    return ws_git_cls(git_exe, base_env)
+    return cast("WorkspaceGit", ws_git_cls(git_exe, base_env))
 
 
 def _env(cwd, index: Optional[str] = None) -> WorkspaceGit:
