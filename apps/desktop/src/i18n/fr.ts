@@ -4210,6 +4210,7 @@ export const frOverrides = {
     subagent: 'Sous-agent',
     goalActive: 'Objectif actif',
     goalBlocked: 'Objectif bloqué',
+    goalNeedsYou: 'Objectif en attente de vous',
     goalDone: 'Objectif terminé',
     goalPaused: 'Objectif en pause',
     goalWaiting: 'Objectif en attente',

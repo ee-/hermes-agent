@@ -5832,6 +5832,7 @@
     "statusStack.goalActive",
     "statusStack.goalBlocked",
     "statusStack.goalDone",
+    "statusStack.goalNeedsYou",
     "statusStack.goalPaused",
     "statusStack.goalWaiting",
     "statusStack.hideStack",

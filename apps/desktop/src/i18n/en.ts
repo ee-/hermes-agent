@@ -3781,6 +3781,7 @@ export const en: Translations = {
     subagent: 'Subagent',
     goalActive: 'Goal active',
     goalBlocked: 'Goal blocked',
+    goalNeedsYou: 'Goal waiting on you',
     goalDone: 'Goal done',
     goalPaused: 'Goal paused',
     goalWaiting: 'Goal waiting',
