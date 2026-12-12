@@ -4167,6 +4167,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       worked: string
       workedFor: (duration: string) => string
       turnDuration: (duration: string) => string
+      reviewGroup: (count: number) => string
       today: (time: string) => string
       yesterday: (time: string) => string
       copy: string
