@@ -768,6 +768,7 @@ class TestSessionRetirementOnRunAgent:
         # Partial result was still returned (caller still sees the error)
         assert result["partial"] is True
         assert result["error"] == "turn timed out after 600.0s"
+        assert result["failed"] is True
 
     def test_normal_turn_keeps_session(self, fake_session):
         """fake_session fixture returns should_retire=False (default).
