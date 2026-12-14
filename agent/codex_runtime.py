@@ -879,8 +879,11 @@ def _turn_result(interrupt: tuple[bool, Any], messages: list[dict[str, Any]], *,
                  error: Any, final_response: Any, **extra: Any) -> dict[str, Any]:
     """Result shape shared with the chat_completions path (``partial`` == ``not completed``)."""
     user_interrupted, interrupt_message = interrupt
+    if error and final_response:
+        final_response = 'Partial assistant output before failure:\n' + str(final_response)[:4000]
     return {
         "final_response": final_response, "messages": messages, "api_calls": api_calls,
+        "failed": bool(error) or (not completed and not user_interrupted),
         "completed": completed, "partial": not completed, "interrupted": user_interrupted,
         **({"interrupt_message": interrupt_message} if interrupt_message else {}),
         "error": error, **extra,
