@@ -130,13 +130,21 @@ def _build_context(agent: Any, s: Any, settings: Mapping[str, Any]) -> TurnRunti
     profile_name = str(delegate_name or getattr(agent, "_profile_name", None) or "default")
     is_subagent = bool(getattr(agent, "is_subagent", False) or delegate_home is not None)
 
+    touch = getattr(agent, '_touch_activity', None)
+
     def _emit_delta(text: str) -> None:
         if text:
+            if touch and text.strip():
+                touch('runtime output')
             agent._fire_stream_delta(text)
 
     def _emit_tool_progress(
         event: str, tool_name: str, preview: str = "", args: Optional[dict[str, Any]] = None, *, is_error: bool = False
     ) -> None:
+        if event == '_watchdog':
+            event = 'subagent_progress'
+        elif touch and event in ('tool.started', 'tool.completed', '_thinking') and tool_name.strip():
+            touch('runtime ' + event)
         cb = getattr(agent, "tool_progress_callback", None)
         if cb:
             cb(event, tool_name, preview, args or {}, is_error=is_error)

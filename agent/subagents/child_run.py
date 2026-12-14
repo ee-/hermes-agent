@@ -647,7 +647,7 @@ def _validate_child_output_schema(
     from agent.subagents.output_schema import append_output_contract, build_retry_message, validate_output
     _first_text = result.get("final_response") or ""
     _schema_valid, _schema_errors = validate_output(_first_text, _output_schema)
-    if _schema_valid or not _first_text.strip() or result.get("interrupted", False):
+    if _schema_valid or not _first_text.strip() or result.get("interrupted") or result.get("failed") or result.get("error"):
         return _SchemaOutcome(_output_schema, _schema_valid, _schema_errors, 0)
 
     # Exactly one retry turn, continuing the child's conversation. The contract is pasted again:

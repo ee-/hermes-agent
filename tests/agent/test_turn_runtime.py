@@ -70,6 +70,20 @@ def _reset_registry():
     turn_runtime._reset_for_tests()
 
 
+def test_warning_relay_is_not_activity():
+    from agent.turn_runtime import _build_context
+
+    agent, state, _, progress = _fake_agent_and_state()
+    seen = []
+    agent._touch_activity = seen.append
+    ctx = _build_context(agent, state, {})
+    ctx.emit_delta('a')
+    ctx.emit_tool_progress('_thinking', 'checking')
+    ctx.emit_tool_progress('_watchdog', '[watchdog] running')
+    assert len(seen) == 2
+    assert progress[-1][0][:2] == ('subagent_progress', '[watchdog] running')
+
+
 def test_real_config_yaml_and_turn_without_loop_integration(tmp_path, monkeypatch):
     home = tmp_path / "hermes-home"
     home.mkdir()
