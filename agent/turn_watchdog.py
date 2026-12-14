@@ -38,7 +38,7 @@ class TurnWatchdog:
         try:
             self._warn('[watchdog] ' + message)
         except Exception:
-            logging.getLogger(__name__).warning('Watchdog warning delivery failed')
+            logging.getLogger(__name__).exception('Watchdog warning delivery failed')
 
     def observe(self, kind: str, identity: str = '', status: str = '', evidence: str = '') -> None:
         if self._stop:
