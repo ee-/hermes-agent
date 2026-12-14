@@ -130,6 +130,25 @@ def make_session(client: FakeClient, **kwargs) -> CodexAppServerSession:
     )
 
 
+class RecordingWatchdog:
+    """Stand-in for TurnWatchdog: records observations and stops when told to."""
+
+    def __init__(self, stop_after_checks: Optional[int] = None, reason: str = "idle timeout after 300s"):
+        self.events: list[tuple[str, str, str, str]] = []
+        self.checks = 0
+        self.stop_after_checks = stop_after_checks
+        self.reason = reason
+
+    def observe(self, kind: str, identity: str = "", status: str = "", evidence: str = "") -> None:
+        self.events.append((kind, identity, status, evidence))
+
+    def check(self) -> Optional[str]:
+        self.checks += 1
+        if self.stop_after_checks is not None and self.checks > self.stop_after_checks:
+            return self.reason
+        return None
+
+
 # ---- choice mapping ----
 
 class TestApprovalChoiceMapping:
@@ -890,9 +909,13 @@ class TestSessionRetirement:
 
 
 
-    def test_final_agent_message_without_turn_completed_is_recovered(self):
-        """A completed assistant item is still a usable terminal response when
-        codex omits turn/completed and then goes quiet.
+    def test_final_agent_message_at_deadline_is_partial_failure_not_success(self):
+        """FLAG: this replaces the old ``...is_recovered`` contract.
+
+        A completed assistant item is only partial output until turn/completed arrives.
+        Accepting it at the deadline reported a timed-out turn as successful. The text
+        stays on the result for the caller to deliver as a failed partial, with interrupt,
+        error and retirement set; the turn is not retried.
         """
         client = FakeClient()
         client.queue_notification(
@@ -907,15 +930,68 @@ class TestSessionRetirement:
             turn_timeout=0.05,
             notification_poll_timeout=0.01,
         )
+        # Partial output is preserved, but the outcome is failure.
         assert r.final_text == "done"
-        assert r.interrupted is False
-        assert r.error is None
-        assert r.should_retire is False
+        assert r.interrupted is True
+        assert r.error is not None and "timed out after 0.05s" in r.error
+        assert r.should_retire is True
         assert any(
             msg["role"] == "assistant" and msg.get("content") == "done"
             for msg in r.projected_messages
         )
-        assert not any(method == "turn/interrupt" for method, _ in client.requests)
+        assert any(method == "turn/interrupt" for method, _ in client.requests)
+        assert [method for method, _ in client.requests].count("turn/start") == 1
+
+
+    def test_watchdog_observes_progress_and_stops_with_partial_text(self):
+        """Text/tool/failure/success reach the watchdog; a stop interrupts, retires and
+        keeps the partial assistant text on a failed result (no retry)."""
+        client = FakeClient()
+        client.queue_notification(
+            "item/started",
+            item={"type": "commandExecution", "id": "ex1", "command": "make test", "cwd": "/tmp"},
+            threadId="t", turnId="tu1",
+        )
+        client.queue_notification(
+            "item/completed",
+            item={
+                "type": "commandExecution", "id": "ex1", "command": "make test", "cwd": "/tmp",
+                "status": "failed", "aggregatedOutput": "boom", "exitCode": 1,
+            },
+            threadId="t", turnId="tu1",
+        )
+        client.queue_notification(
+            "item/completed",
+            item={
+                "type": "commandExecution", "id": "ex2", "command": "echo ok", "cwd": "/tmp",
+                "status": "completed", "aggregatedOutput": "ok", "exitCode": 0,
+            },
+            threadId="t", turnId="tu1",
+        )
+        client.queue_notification(
+            "item/agentMessage/delta", threadId="t", turnId="tu1", delta="working",
+        )
+        client.queue_notification(
+            "item/completed",
+            item={"type": "agentMessage", "id": "m1", "text": "partial answer"},
+            threadId="t", turnId="tu1",
+        )
+        watchdog = RecordingWatchdog(stop_after_checks=5)
+        r = make_session(client).run_turn(
+            "go", turn_timeout=float("inf"), notification_poll_timeout=0.01, watchdog=watchdog,
+        )
+
+        assert [event[0] for event in watchdog.events] == ["tool", "failure", "success", "text", "text"]
+        assert watchdog.events[0][1:3] == ("ex1", "in_progress") and "make test" in watchdog.events[0][3]
+        assert watchdog.events[1][1:3] == ("ex1", "failed")
+        assert "make test" in watchdog.events[1][3] and "boom" in watchdog.events[1][3]
+        assert watchdog.events[2][1:3] == ("ex2", "completed")
+        assert r.final_text == "partial answer"
+        assert r.interrupted is True
+        assert r.should_retire is True
+        assert r.error is not None and "stopped by watchdog" in r.error
+        assert any(method == "turn/interrupt" for method, _ in client.requests)
+        assert [method for method, _ in client.requests].count("turn/start") == 1
 
 
     def test_post_tool_silence_warns_but_does_not_retire_a_healthy_turn(self, caplog):

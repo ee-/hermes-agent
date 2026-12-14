@@ -103,6 +103,99 @@ def _notification_belongs_to_turn(note: dict, *, thread_id: Optional[str], turn_
     )
 
 
+_WATCHDOG_TOOL_ITEM_TYPES = frozenset({
+    "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
+})
+_WATCHDOG_TEXT_DELTA_METHODS = frozenset({
+    "item/agentMessage/delta", "item/reasoning/delta", "item/reasoning/summaryDelta",
+    "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
+})
+_WATCHDOG_FAILURE_STATUSES = frozenset({"failed", "failure", "error", "declined", "cancelled"})
+_WATCHDOG_SUCCESS_STATUSES = frozenset({"completed", "success", "succeeded", "applied"})
+
+
+def _watchdog_item_label(item: dict) -> str:
+    """Stable operation identity for the watchdog; never includes streamed output."""
+    item_type = item.get("type") or "tool"
+    if item_type == "commandExecution":
+        return f"exec {item.get('command') or ''}".strip()
+    if item_type == "fileChange":
+        paths = [str(change.get("path") or "") for change in item.get("changes") or [] if isinstance(change, dict)]
+        return f"apply_patch {' '.join(path for path in paths if path)}".strip()
+    if item_type == "mcpToolCall":
+        return f"mcp.{item.get('server') or 'mcp'}.{item.get('tool') or 'unknown'}"
+    if item_type == "dynamicToolCall":
+        return str(item.get("tool") or "dynamic")
+    if item_type == "webSearch":
+        return f"web_search {item.get('query') or ''}".strip()
+    return str(item_type)
+
+
+def _watchdog_item_error(item: dict) -> str:
+    """Failure evidence beyond an exit code: the operation error text."""
+    error = item.get("error")
+    if error:
+        return str(error)
+    item_type = item.get("type") or ""
+    if item_type == "commandExecution":
+        exit_code = item.get("exitCode")
+        if exit_code is not None and exit_code != 0:
+            return f"exit={exit_code} {str(item.get('aggregatedOutput') or '')[-300:]}"
+    elif item_type == "fileChange":
+        status = item.get("status") or ""
+        if status and status not in _WATCHDOG_SUCCESS_STATUSES:
+            return f"status={status}"
+    elif item_type == "dynamicToolCall" and item.get("success") is False:
+        return "success=false"
+    return ""
+
+
+def _watchdog_item_text(item: dict) -> str:
+    if item.get("type") == "reasoning":
+        parts = [*(item.get("summary") or []), *(item.get("content") or [])]
+        return "\n".join(part for part in parts if isinstance(part, str) and part.strip())
+    text = item.get("text")
+    return text if isinstance(text, str) and text.strip() else ""
+
+
+def _observe_turn_watchdog(watchdog: Any, note: dict) -> None:
+    """Feed one in-scope notification to TurnWatchdog. No-op when no watchdog is attached."""
+    if watchdog is None or not isinstance(note, dict):
+        return
+    method = note.get("method") or ""
+    params = note.get("params") or {}
+    if not isinstance(params, dict):
+        return
+    if method in _WATCHDOG_TEXT_DELTA_METHODS:
+        text = params.get("delta") or params.get("text")
+        if isinstance(text, str) and text.strip():
+            watchdog.observe("text", evidence=text)
+        return
+    if method not in {"item/started", "item/updated", "item/completed"}:
+        return
+    item = params.get("item")
+    if not isinstance(item, dict):
+        return
+    item_type = item.get("type") or ""
+    if item_type in {"agentMessage", "reasoning"}:
+        text = _watchdog_item_text(item)
+        if text:
+            watchdog.observe("text", evidence=text)
+        return
+    if item_type not in _WATCHDOG_TOOL_ITEM_TYPES:
+        return
+    label = _watchdog_item_label(item)
+    identity = str(item.get("id") or "") or label
+    status = str(item.get("status") or "")
+    error = _watchdog_item_error(item)
+    if error or status in _WATCHDOG_FAILURE_STATUSES:
+        watchdog.observe("failure", identity, "failed", f"{label}: {error or status}")
+    elif status in _WATCHDOG_SUCCESS_STATUSES or (method == "item/completed" and not status):
+        watchdog.observe("success", identity, "completed", label)
+    else:
+        watchdog.observe("tool", identity, status or "in_progress", label)
+
+
 _TEXT_PART_TYPES = frozenset({"text", "input_text"})
 _IMAGE_URL_SCHEMES = ("data:", "http://", "https://")
 
@@ -422,12 +515,17 @@ class CodexAppServerSession:
         return True
 
     def _absorb_notification(
-        self, result: TurnResult, projector: CodexEventProjector, note: dict
+        self, result: TurnResult, projector: CodexEventProjector, note: dict, watchdog: Any = None,
     ) -> tuple[ProjectionResult, bool]:
-        """Fan one in-scope notification out to display, accounting, file-change tracking and the projector.
+        """Fan one in-scope notification out to display, accounting, file-change tracking, the projector
+        and an optional TurnWatchdog.
 
         Returns (projection, aborted); aborted = agent text carried a terminal ``<turn_aborted>`` marker.
         """
+        try:
+            _observe_turn_watchdog(watchdog, note)
+        except Exception:  # pragma: no cover - watchdog must never tear down the turn
+            logger.debug("turn watchdog observe raised", exc_info=True)
         if self._on_event is not None:
             try:
                 self._on_event(note)
@@ -454,6 +552,7 @@ class CodexAppServerSession:
         self, user_input: Any, *, model: Optional[str] = None, reasoning_effort: Optional[str] = None,
         service_tier: Optional[str] = None, turn_timeout: float = 600.0,
         notification_poll_timeout: float = 0.25, post_tool_quiet_timeout: float = 90.0,
+        watchdog: Any = None,
     ) -> TurnResult:
         """Send a user message and block until turn/completed, bridging approvals and projecting items.
 
@@ -466,7 +565,11 @@ class CodexAppServerSession:
         without emitting another item or `turn/completed`, log a warning (once per tool result) and keep
         waiting. Wire silence is not evidence of a wedged process: after a large tool output codex can
         reason for minutes without emitting a single event while the app-server still answers RPCs
-        (#112928). Only subprocess death or ``turn_timeout`` retires the session.
+        (#112928). Subprocess death, ``turn_timeout``, or a watchdog stop retires the session.
+
+        watchdog: optional TurnWatchdog observing text/tool/failure/success events. When present,
+        ``turn_timeout`` is the caller's absolute cap (subagents pass infinity and rely on the watchdog).
+        A deadline or watchdog stop is a failed partial turn, never a successful one.
         """
         result = TurnResult()
         if self._start_for(result):
@@ -486,13 +589,14 @@ class CodexAppServerSession:
                 ts = self._request_for(result, "turn/start", params, "turn/start")
                 if ts is not None:
                     self._service_tier_sent = service_tier
-                    self._run_started_turn(result, ts, turn_timeout, notification_poll_timeout, post_tool_quiet_timeout)
+                    self._run_started_turn(
+                        result, ts, turn_timeout, notification_poll_timeout, post_tool_quiet_timeout, watchdog)
         self._interrupt_event.clear()
         return result
 
     def _run_started_turn(
         self, result: TurnResult, ts: dict, turn_timeout: float, notification_poll_timeout: float,
-        post_tool_quiet_timeout: float,
+        post_tool_quiet_timeout: float, watchdog: Any = None,
     ) -> None:
         """Drive an accepted ``turn/start`` to completion: quiet warning, approvals, projection."""
         projector = CodexEventProjector()
@@ -527,7 +631,7 @@ class CodexAppServerSession:
                 if not _notification_belongs_to_turn(pending, thread_id=self._thread_id, turn_id=result.turn_id):
                     logger.debug("ignoring foreign codex notification while draining server request: method=%s", pending.get("method"))
                     continue
-                proj, aborted = self._absorb_notification(result, projector, pending)
+                proj, aborted = self._absorb_notification(result, projector, pending, watchdog)
                 if proj.is_tool_iteration:
                     last_tool_completion_at = time.monotonic()
                 turn_complete = turn_complete or aborted
@@ -538,7 +642,7 @@ class CodexAppServerSession:
 
         def on_note(note: dict, method: str) -> bool:
             nonlocal last_tool_completion_at
-            projection, aborted = self._absorb_notification(result, projector, note)
+            projection, aborted = self._absorb_notification(result, projector, note, watchdog)
             if projection.is_tool_iteration:
                 last_tool_completion_at = time.monotonic()
             elif projection.messages or projection.final_text is not None:
@@ -555,7 +659,7 @@ class CodexAppServerSession:
         self._drive_turn(
             result, turn_timeout=turn_timeout, notification_poll_timeout=notification_poll_timeout,
             timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
-            on_note=on_note, accept_final_text_at_deadline=True,
+            on_note=on_note, watchdog=watchdog,
         )
         with self._active_turn_lock:
             self._active_turn_id = None
@@ -565,15 +669,16 @@ class CodexAppServerSession:
         timeout_label: str, on_server_request: Callable[[dict], bool],
         on_note: Callable[[dict, str], bool], before_poll: Optional[Callable[[], bool]] = None,
         pre_scope_filter: Optional[Callable[[dict, str], bool]] = None,
-        accept_final_text_at_deadline: bool = False,
+        watchdog: Any = None,
     ) -> None:
         """Shared poll loop for run_turn / compact_thread until turn/completed or deadline.
 
         Per iteration: interrupt -> subprocess death -> ``before_poll`` (quiet warning) ->
         server requests (answered first so codex isn't blocked) -> one notification,
         filtered by ``pre_scope_filter`` then turn scope, handed to ``on_note``. Hooks
-        return True to complete the turn. Deadline without completion interrupts and
-        retires the session.
+        return True to complete the turn. A deadline or watchdog stop without a
+        turn/completed interrupts and retires the session; partial text stays on the
+        failed result and is never promoted to success.
         """
         deadline = time.monotonic() + turn_timeout
         turn_complete = False
@@ -586,6 +691,9 @@ class CodexAppServerSession:
             if self._subprocess_died(result, client) or client is None:  # `is None` narrows only; already retired
                 break
             if before_poll is not None and before_poll():
+                break
+            if watchdog is not None and (reason := watchdog.check()):
+                result.error = f"{timeout_label} stopped by watchdog: {reason}"
                 break
             sreq = client.take_server_request(timeout=0)
             if sreq is not None:
@@ -605,13 +713,6 @@ class CodexAppServerSession:
                 logger.debug("ignoring foreign codex notification: method=%s", method)
                 continue
             turn_complete = on_note(note, method)
-
-        if accept_final_text_at_deadline and not turn_complete and not result.interrupted and result.final_text and result.error is None:
-            logger.warning(
-                "codex app-server turn reached deadline after a completed assistant message but before "
-                "turn/completed; accepting the assistant text as the terminal response"
-            )
-            turn_complete = True
 
         if not turn_complete and not result.interrupted:
             self._issue_interrupt(result.turn_id)

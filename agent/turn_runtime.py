@@ -41,6 +41,7 @@ class TurnRuntimeContext:
     emit_tool_progress: Callable[..., None]
     drain_steer: Callable[[], Optional[str]]
     is_interrupted: Callable[[], bool]
+    emit_usage: Optional[Callable[[Mapping[str, Any]], None]] = None
 
 
 @dataclass(frozen=True)

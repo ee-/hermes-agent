@@ -23,6 +23,7 @@ from agent.stream_single_writer import claim_stream_writer, stream_writer_is_cur
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
 from agent.stream_diag import buffer_connect_exhausted_notice
+from agent.turn_watchdog import TurnWatchdog
 from agent.usage_anchor import set_usage_anchor
 from persistence.workers.vocabulary import CODEX_THREAD_ID_MODEL_CONFIG_KEY
 
@@ -514,6 +515,29 @@ def _close_codex_session(agent) -> None:
     agent._codex_session = None
 
 
+def _codex_subagent_watchdog(agent) -> TurnWatchdog | None:
+    """Per-turn stall watchdog for delegated codex turns; None keeps the primary agent's 600s wall.
+
+    A subagent's default turn gets no wall-clock deadline: legitimate deep work can run longer than
+    600s. The watchdog warns through the child's progress callback and stops after idleness or a
+    repeated identical failure instead. Explicit upstream child caps are unchanged.
+    """
+    if getattr(agent, "platform", None) != "subagent" and getattr(agent, "is_subagent", False) is not True:
+        return None
+    progress = getattr(agent, "tool_progress_callback", None)
+
+    def warn(message: str) -> None:
+        if progress is None:
+            logger.warning("%s", message)
+            return
+        _call_guarded(
+            progress, "tool_progress_callback raised on watchdog warning",
+            args=("subagent_progress", message, "", {}), kwargs={"is_error": False},
+        )
+
+    return TurnWatchdog(warn=warn, idle=300, soft=1800)
+
+
 def _consume_user_interrupt(agent, active: bool = True) -> tuple[bool, Any]:
     """(user_interrupted, interrupt_message); clears the agent-level interrupt so a hard
     stop cannot poison the next turn (mirrors the conversation-loop finalizer)."""
@@ -813,10 +837,15 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
     try:
         _start_codex_thread(agent)
         wire_model = _codex_wire_model(agent, getattr(agent, "_codex_session_model_provider", None))
+        watchdog = _codex_subagent_watchdog(agent)
+        # Subagents trade the default 600s wall for the watchdog; primary keeps run_turn's default.
+        turn_limits: dict[str, Any] = (
+            {"watchdog": watchdog, "turn_timeout": float("inf")} if watchdog is not None else {}
+        )
         turn = agent._codex_session.run_turn(
             user_input=user_message,
             model=wire_model, reasoning_effort=_codex_turn_effort(agent, wire_model),
-            service_tier=_codex_turn_service_tier(agent))
+            service_tier=_codex_turn_service_tier(agent), **turn_limits)
     except Exception as exc:
         logger.exception("codex app-server turn failed")
         _close_codex_session(agent)
