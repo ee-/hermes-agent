@@ -994,6 +994,132 @@ class TestSessionRetirement:
         assert [method for method, _ in client.requests].count("turn/start") == 1
 
 
+    def test_watchdog_liveness_probe_keeps_active_thread_alive_and_observes_compaction(self):
+        """Active thread/read probe keeps a quiet but live codex turn running without hard-kill,
+        and compaction/outputDelta events are counted as watchdog progress."""
+        from agent.turn_watchdog import TurnWatchdog
+
+        now = [0.0]
+        warnings: list[str] = []
+        probe_calls = [0]
+
+        def handler(method, params):
+            if method == "thread/start":
+                return {"thread": {"id": "thread-fake-001"}}
+            if method == "turn/start":
+                return {"turn": {"id": "turn-fake-001"}}
+            if method == "thread/read":
+                probe_calls[0] += 1
+                assert params == {"threadId": "thread-fake-001", "includeTurns": False}
+                if probe_calls[0] >= 2:
+                    client.queue_notification(
+                        "item/completed",
+                        item={"type": "agentMessage", "id": "m1", "text": "all done"},
+                        threadId="t", turnId="tu1",
+                    )
+                    client.queue_notification(
+                        "turn/completed",
+                        threadId="t", turn={"id": "tu1", "status": "completed"},
+                    )
+                return {"thread": {"id": "thread-fake-001", "status": {"type": "active", "activeFlags": []}}}
+            return {}
+
+        client = FakeClient()
+        client._request_handler = handler
+        client.queue_notification(
+            "item/started",
+            item={"type": "contextCompaction", "id": "cmp-1"},
+            threadId="t", turnId="tu1",
+        )
+        client.queue_notification(
+            "item/commandExecution/outputDelta",
+            threadId="t", turnId="tu1", delta="running tests...",
+        )
+
+        def fake_clock():
+            now[0] += 160.0
+            return now[0]
+
+        watchdog = TurnWatchdog(warn=warnings.append, idle=300, soft=1800, clock=fake_clock, idle_stop=False)
+        r = make_session(client).run_turn(
+            "go", turn_timeout=float("inf"), notification_poll_timeout=0.01, watchdog=watchdog,
+        )
+        assert probe_calls[0] >= 2
+        assert r.error is None
+        assert r.interrupted is False
+        assert r.final_text == "all done"
+        assert any("alive (thread active)" in w for w in warnings)
+
+    def test_watchdog_liveness_probe_stops_when_rpc_times_out(self):
+        """A wedged app-server that fails thread/read with TimeoutError is stopped by the watchdog."""
+        from agent.turn_watchdog import TurnWatchdog
+
+        now = [0.0]
+
+        def handler(method, params):
+            if method == "thread/start":
+                return {"thread": {"id": "thread-fake-001"}}
+            if method == "turn/start":
+                return {"turn": {"id": "turn-fake-001"}}
+            if method == "thread/read":
+                raise TimeoutError("codex app-server method 'thread/read' timed out after 10.0s")
+            return {}
+
+        client = FakeClient()
+        client._request_handler = handler
+
+        def fake_clock():
+            now[0] += 200.0
+            return now[0]
+
+        watchdog = TurnWatchdog(warn=lambda _: None, idle=300, soft=1800, clock=fake_clock, idle_stop=False)
+        r = make_session(client).run_turn(
+            "go", turn_timeout=float("inf"), notification_poll_timeout=0.01, watchdog=watchdog,
+        )
+        assert r.error is not None
+        assert "healthcheck failed" in r.error
+        assert "RPC timed out" in r.error
+        assert r.should_retire is True
+
+    def test_watchdog_liveness_probe_idle_does_not_abort_queued_completion(self):
+        """If thread/read returns idle while turn/completed is already queued, finish cleanly."""
+        from agent.turn_watchdog import TurnWatchdog
+
+        now = [0.0]
+
+        def handler(method, params):
+            if method == "thread/start":
+                return {"thread": {"id": "thread-fake-001"}}
+            if method == "turn/start":
+                return {"turn": {"id": "turn-fake-001"}}
+            if method == "thread/read":
+                client.queue_notification(
+                    "item/completed",
+                    item={"type": "agentMessage", "id": "m1", "text": "finished just in time"},
+                    threadId="t", turnId="tu1",
+                )
+                client.queue_notification(
+                    "turn/completed",
+                    threadId="t", turn={"id": "tu1", "status": "completed"},
+                )
+                return {"thread": {"id": "thread-fake-001", "status": {"type": "idle"}}}
+            return {}
+
+        client = FakeClient()
+        client._request_handler = handler
+
+        def fake_clock():
+            now[0] += 350.0
+            return now[0]
+
+        watchdog = TurnWatchdog(warn=lambda _: None, idle=300, soft=1800, clock=fake_clock, idle_stop=False)
+        r = make_session(client).run_turn(
+            "go", turn_timeout=float("inf"), notification_poll_timeout=0.01, watchdog=watchdog,
+        )
+        assert r.error is None
+        assert r.interrupted is False
+        assert r.final_text == "finished just in time"
+
     def test_post_tool_silence_warns_but_does_not_retire_a_healthy_turn(self, caplog):
         """#112928: codex can reason for minutes after a large tool result without
         emitting a single wire event while the process stays alive. Silence past
