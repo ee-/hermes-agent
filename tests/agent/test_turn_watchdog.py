@@ -58,3 +58,33 @@ class WatchdogTests(unittest.TestCase):
         self.assertIsNone(w.check())
         w.observe('tool', 'two', 'pending')
         self.assertIn('budget', w.check())
+
+    def test_liveness_probe_keeps_alive_turn_running_without_idle_hard_kill(self):
+        probes = []
+        w = TurnWatchdog(
+            warn=self.events.append, clock=lambda: self.now, idle=300, idle_stop=False,
+            liveness_probe=lambda: (probes.append(self.now) or True, 'thread active'),
+        )
+        for t in (180, 299, 300, 350, 599, 600, 900):
+            self.now = t
+            self.assertIsNone(w.check())
+        self.assertEqual(probes, [300, 600, 900])
+        self.assertTrue(any('alive (thread active)' in e for e in self.events))
+
+    def test_liveness_probe_failure_stops_immediately(self):
+        w = TurnWatchdog(
+            warn=self.events.append, clock=lambda: self.now, idle=300, idle_stop=False,
+            liveness_probe=lambda: (False, 'codex app-server RPC timed out'),
+        )
+        self.now = 300
+        stop = w.check()
+        self.assertIsNotNone(stop)
+        self.assertIn('healthcheck failed', stop)
+        self.assertIn('RPC timed out', stop)
+
+    def test_idle_stop_false_without_probe_only_warns(self):
+        w = TurnWatchdog(warn=self.events.append, clock=lambda: self.now, idle=300, idle_stop=False)
+        for t in (300, 450, 600):
+            self.now = t
+            self.assertIsNone(w.check())
+        self.assertEqual(len(self.events), 2)

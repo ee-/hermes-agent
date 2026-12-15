@@ -110,6 +110,16 @@ _WATCHDOG_TEXT_DELTA_METHODS = frozenset({
     "item/agentMessage/delta", "item/reasoning/delta", "item/reasoning/summaryDelta",
     "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
 })
+_WATCHDOG_PROGRESS_METHODS = frozenset({
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+    "item/fileChange/patchUpdated",
+    "item/mcpToolCall/progress",
+    "item/plan/delta",
+    "thread/compacted",
+    "turn/diff/updated",
+    "turn/plan/updated",
+})
 _WATCHDOG_FAILURE_STATUSES = frozenset({"failed", "failure", "error", "declined", "cancelled"})
 _WATCHDOG_SUCCESS_STATUSES = frozenset({"completed", "success", "succeeded", "applied"})
 
@@ -171,12 +181,18 @@ def _observe_turn_watchdog(watchdog: Any, note: dict) -> None:
         if isinstance(text, str) and text.strip():
             watchdog.observe("text", evidence=text)
         return
+    if method in _WATCHDOG_PROGRESS_METHODS:
+        watchdog.observe("text", evidence=method)
+        return
     if method not in {"item/started", "item/updated", "item/completed"}:
         return
     item = params.get("item")
     if not isinstance(item, dict):
         return
     item_type = item.get("type") or ""
+    if item_type == "contextCompaction":
+        watchdog.observe("text", evidence="contextCompaction")
+        return
     if item_type in {"agentMessage", "reasoning"}:
         text = _watchdog_item_text(item)
         if text:
@@ -656,13 +672,60 @@ class CodexAppServerSession:
                 self._set_classified_error(result, f"turn ended status={turn_status}", err_msg, err_msg)
             return True
 
-        self._drive_turn(
-            result, turn_timeout=turn_timeout, notification_poll_timeout=notification_poll_timeout,
-            timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
-            on_note=on_note, watchdog=watchdog,
-        )
-        with self._active_turn_lock:
-            self._active_turn_id = None
+        has_probe_setter = watchdog is not None and hasattr(watchdog, "set_liveness_probe")
+        if has_probe_setter:
+            watchdog.set_liveness_probe(self._probe_turn_liveness)
+        try:
+            self._drive_turn(
+                result, turn_timeout=turn_timeout, notification_poll_timeout=notification_poll_timeout,
+                timeout_label="turn", before_poll=warn_if_quiet, on_server_request=on_server_request,
+                on_note=on_note, watchdog=watchdog,
+            )
+        finally:
+            if has_probe_setter:
+                watchdog.set_liveness_probe(None)
+            with self._active_turn_lock:
+                self._active_turn_id = None
+
+    def _probe_turn_liveness(self) -> tuple[bool, str]:
+        """Active JSON-RPC healthcheck against codex app-server while a turn is quiet.
+
+        Uses metadata-only thread/read so the probe is O(1) and does not hydrate rollout history.
+        """
+        client = self._client
+        if client is None or not client.is_alive():
+            return False, "codex app-server process exited"
+        if not self._thread_id:
+            return True, "process alive (no thread id)"
+        try:
+            resp = client.request(
+                "thread/read",
+                {"threadId": self._thread_id, "includeTurns": False},
+                timeout=10.0,
+            )
+        except TimeoutError:
+            return False, "codex app-server RPC timed out"
+        except CodexAppServerTransportError as exc:
+            return False, f"codex app-server transport lost: {exc}"
+        except CodexAppServerError as exc:
+            # The app-server event loop answered our RPC, so the process is responsive
+            # even if this build/version rejects thread/read.
+            return True, f"rpc responsive (thread/read code={exc.code})"
+        thread = resp.get("thread") if isinstance(resp, dict) else None
+        status = thread.get("status") if isinstance(thread, dict) else None
+        status_type = status.get("type") if isinstance(status, dict) else None
+        if status_type == "active":
+            flags = status.get("activeFlags") if isinstance(status, dict) else None
+            flag_str = f" flags={flags}" if flags else ""
+            return True, f"thread active{flag_str}"
+        if status_type == "idle":
+            notif_q = getattr(client, "_notifications", None)
+            if notif_q is not None and (not notif_q.empty() if hasattr(notif_q, "empty") else bool(notif_q)):
+                return True, "thread idle with queued notifications"
+            return False, "thread became idle without turn/completed"
+        if status_type in {"systemError", "notLoaded"}:
+            return False, f"thread status is {status_type}"
+        return True, f"rpc responsive (status={status_type or 'unknown'})"
 
     def _drive_turn(
         self, result: TurnResult, *, turn_timeout: float, notification_poll_timeout: float,

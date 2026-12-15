@@ -18,21 +18,28 @@ class TurnWatchdog:
 
     def __init__(self, *, warn: Callable[[str], None], idle: float = 300,
                  soft: float = 1800, clock: Callable[[], float] = time.monotonic,
-                 max_tools: int | None = None):
+                 max_tools: int | None = None, idle_stop: bool = True,
+                 liveness_probe: Callable[[], tuple[bool, str]] | None = None):
         if not all(math.isfinite(t) and t > 0 for t in (idle, soft)):
             raise ValueError('watchdog intervals must be positive and finite')
         if max_tools is not None and max_tools < 1:
             raise ValueError('max_tools must be positive')
         self._warn, self._clock = warn, clock
         self._idle, self._soft = idle, soft
+        self._idle_stop = idle_stop
+        self._liveness_probe = liveness_probe
         self._start = self.last_activity = clock()
         self.last_progress: float | None = None
         self._soft_sent = self._idle_sent = False
+        self._next_probe_at: float | None = None
         self._stop: str | None = None
         self._calls: OrderedDict[str, str] = OrderedDict()
         self._failure = None
         self._repeats = 0
         self._max_tools, self._started = max_tools, 0
+
+    def set_liveness_probe(self, probe: Callable[[], tuple[bool, str]] | None) -> None:
+        self._liveness_probe = probe
 
     def _notify(self, message: str) -> None:
         try:
@@ -46,6 +53,7 @@ class TurnWatchdog:
         if kind == 'text':  # adapters filter empty chunks; do not retain model output
             self.last_activity = self._clock()
             self._idle_sent = False
+            self._next_probe_at = None
             return
         if kind not in ('tool', 'success', 'failure') or not identity:
             return
@@ -64,6 +72,7 @@ class TurnWatchdog:
             self._calls.popitem(last=False)
         self.last_activity = self._clock()
         self._idle_sent = False
+        self._next_probe_at = None
         if kind == 'success':
             self.last_progress = self.last_activity
             self._failure, self._repeats = None, 0
@@ -86,8 +95,26 @@ class TurnWatchdog:
         quiet = now - self.last_activity
         running = any(s in ('tool:in_progress', 'tool:running') for s in self._calls.values())
         if quiet >= self._idle * (2 if running else 1):
-            self._stop = f'idle timeout after {quiet:g}s without activity'
-            return self._stop
+            if self._liveness_probe is not None:
+                if self._next_probe_at is None or now >= self._next_probe_at:
+                    self._next_probe_at = now + self._idle
+                    try:
+                        alive, detail = self._liveness_probe()
+                    except Exception as exc:
+                        logging.getLogger(__name__).exception('Watchdog liveness probe raised')
+                        alive, detail = False, f'liveness probe raised: {exc}'
+                    if not alive:
+                        self._stop = f'healthcheck failed after {quiet:g}s without activity: {detail}'
+                        return self._stop
+                    self._idle_sent = True
+                    self._notify(f'No activity for {quiet:.0f}s; alive ({detail}); continuing')
+            elif self._idle_stop:
+                self._stop = f'idle timeout after {quiet:g}s without activity'
+                return self._stop
+            elif self._next_probe_at is None or now >= self._next_probe_at:
+                self._next_probe_at = now + self._idle
+                self._idle_sent = True
+                self._notify(f'No activity for {quiet:.0f}s; in-flight tool: {running}; continuing')
         if not self._idle_sent and quiet >= self._idle * 0.6:
             self._idle_sent = True
             self._notify(f'No activity for {quiet:.0f}s; in-flight tool: {running}')

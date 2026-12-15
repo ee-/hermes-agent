@@ -518,9 +518,11 @@ def _close_codex_session(agent) -> None:
 def _codex_subagent_watchdog(agent) -> TurnWatchdog | None:
     """Per-turn stall watchdog for delegated codex turns; None keeps the primary agent's 600s wall.
 
-    A subagent's default turn gets no wall-clock deadline: legitimate deep work can run longer than
-    600s. The watchdog warns through the child's progress callback and stops after idleness or a
-    repeated identical failure instead. Explicit upstream child caps are unchanged.
+    A subagent's default turn gets no wall-clock or idle hard-kill deadline: legitimate deep work
+    (including long reasoning, compaction, or slow upstream responses) can stay quiet longer than
+    300s. When quiet, the session runs an active JSON-RPC liveness probe against codex app-server
+    and only stops if the process/RPC/thread healthcheck fails or a tool repeats the same failure.
+    Explicit upstream child caps are unchanged.
     """
     if getattr(agent, "platform", None) != "subagent" and getattr(agent, "is_subagent", False) is not True:
         return None
@@ -535,7 +537,7 @@ def _codex_subagent_watchdog(agent) -> TurnWatchdog | None:
             args=("subagent_progress", message, "", {}), kwargs={"is_error": False},
         )
 
-    return TurnWatchdog(warn=warn, idle=300, soft=1800)
+    return TurnWatchdog(warn=warn, idle=300, soft=1800, idle_stop=False)
 
 
 def _consume_user_interrupt(agent, active: bool = True) -> tuple[bool, Any]:
